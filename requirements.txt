@@ -1,0 +1,14 @@
+streamlit>=1.67.0
+folium>=1.0.0
+streamlit-folium>=0.28.0
+rasterio>=1.5.0
+shapely>=2.2.0
+pyproj>=3.8.0
+scikit-image>=0.26.0
+matplotlib>=3.11.0
+pandas>=3.1.0
+numpy>=2.5.0
+networkx>=3.7
+requests>=2.34.0
+pytest>=9.2.0
+
