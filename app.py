@@ -106,7 +106,7 @@ else:
     if SAMPLE_S1.exists():
         st.sidebar.info("Benchmark chip: `Bolivia_103757_S1Hand.tif` (validates SAR pipeline; located in Bolivia).")
     else:
-        st.sidebar.error(f"Sample not found at {SAMPLE_S1}")
+        st.sidebar.warning("Benchmark sample is not bundled in this deployment. Switch to 'Upload Regional / Custom GeoTIFF' above to analyse a GeoTIFF.")
 
 st.sidebar.header("2. Segmentation & Map Focus")
 band_index = st.sidebar.selectbox("SAR Band (1=VV, 2=VH)", options=[1, 2], index=0)
@@ -215,7 +215,10 @@ else:
             st.stop()
 
 if raster_to_run is None:
-    st.info("Upload a GeoTIFF raster in the sidebar or select the Sen1Floods11 benchmark sample to begin.")
+    st.info(
+        "No satellite raster is currently loaded. Select **Upload Regional / Custom GeoTIFF** in the sidebar "
+        "to upload a Sentinel-1 GeoTIFF (or place the Sen1Floods11 `Bolivia_103757` benchmark in `data/raw/sen1floods11_samples/`)."
+    )
     st.stop()
 
 # Deterministic run_id enables effective @st.cache_data reuse across tab/GNSS changes
@@ -781,8 +784,8 @@ with tab_plan:
         st.markdown(f"  - **Uncertainty:** {rec['uncertainty']}")
 
 with tab_export:
-    st.write(f"Saved outputs in `{OUTPUT_DIR}`:")
-    st.code(f"{geojson_path}\n{csv_path}\n{viz_path}")
+    st.write("Generated outputs (ready for download):")
+    st.code(f"{Path(geojson_path).name}\n{Path(csv_path).name}\n{Path(viz_path).name}")
     e1, e2, e3 = st.columns(3)
     with e1:
         st.download_button(

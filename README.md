@@ -12,17 +12,25 @@ AEGIS is a modular geospatial emergency-intelligence platform built for flood di
 
 ---
 
-## Quickstart
+## Quickstart (Local)
 
 ```bash
 cd ~/Projects/Aegis
 python -m venv .venv
 source .venv/bin/activate
-pip install -r requirements.txt
+pip install -r requirements-dev.txt
 streamlit run app.py
 ```
 
 Open `http://localhost:8501` in your browser. Optionally set `AEGIS_DATA_DIR` to store data and outputs in a custom directory (defaults to `/data/Aegis` if present, otherwise `./data`).
+
+## Cloud Deployment (Streamlit Community Cloud)
+- **Supported Python Version:** Python `3.11`, `3.12`, or `3.13` (developed and tested on `3.13.18`).
+- **Entrypoint:** `app.py`
+- **Dependencies:** `requirements.txt` (all geospatial packages—`rasterio`, `shapely`, `pyproj`—use self-contained binary wheels; no system `GDAL` or `Fiona` installation or `packages.txt` is required).
+- **Environment Variables:** None required (`AEGIS_DATA_DIR` is optional; defaults to `./data` in the container).
+- **Hardware / Resource Requirements:** CPU-only (no GPU/CUDA or physical NavIC receiver required); fits comfortably within Streamlit Community Cloud's standard ~1 GB RAM limit for 512×512 to ~2048×2048 GeoTIFF chips (`100 MB` upload cap enforced).
+- **Dataset Limitations in Cloud:** Large satellite datasets are not committed to GitHub. When deployed without local benchmark files, the app starts in an honest unavailable state for the benchmark until a user uploads a GeoTIFF (`.tif`/`.tiff`) and optional OSM `.geojson` extract.
 
 ## Run Tests
 
