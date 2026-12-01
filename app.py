@@ -28,6 +28,7 @@ from src.geospatial.analysis import (
     export_geospatial_outputs,
     sanitize_run_id,
 )
+from src.geospatial.map_view import build_operational_map
 from src.geospatial.navic_gnss import (
     GNSSIncidentReport,
     check_local_gnss_hardware,
@@ -214,47 +215,54 @@ else:
             st.error(f"Upload validation error: {exc}")
             st.stop()
 
+seg = None
+impact = None
+viz_path = None
+geojson_path = None
+csv_path = None
+
 if raster_to_run is None:
     st.info(
-        "No satellite raster is currently loaded. Select **Upload Regional / Custom GeoTIFF** in the sidebar "
-        "to upload a Sentinel-1 GeoTIFF (or place the Sen1Floods11 `Bolivia_103757` benchmark in `data/raw/sen1floods11_samples/`)."
+        "No satellite raster is currently loaded — showing the operational map and GNSS/NavIC telemetry for "
+        f"**{region.state}**. Select **Upload Regional / Custom GeoTIFF** in the sidebar to run flood segmentation."
     )
-    st.stop()
+    st.session_state["last_run_id"] = sanitize_run_id(f"{region.region_id}_no_raster")
+else:
+    # Deterministic run_id enables effective @st.cache_data reuse across tab/GNSS changes
+    deterministic_run_id = sanitize_run_id(f"{run_label}_{content_sig}")
+    st.session_state["last_run_id"] = deterministic_run_id
 
-# Deterministic run_id enables effective @st.cache_data reuse across tab/GNSS changes
-deterministic_run_id = sanitize_run_id(f"{run_label}_{content_sig}")
-st.session_state["last_run_id"] = deterministic_run_id
+    osm_geojson_str: str | None = None
+    if uploaded_osm_geojson is not None:
+        raw_osm_bytes = uploaded_osm_geojson.getvalue()
+        if len(raw_osm_bytes) > MAX_GEOJSON_BYTES:
+            st.error(f"Uploaded GeoJSON exceeds {MAX_GEOJSON_BYTES // (1024*1024)} MB limit.")
+            st.stop()
+        try:
+            osm_geojson_str = raw_osm_bytes.decode("utf-8")
+            parsed_check = json.loads(osm_geojson_str)
+            if not isinstance(parsed_check, dict) or parsed_check.get("type") != "FeatureCollection":
+                raise ValueError("GeoJSON root must be a FeatureCollection.")
+        except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
+            st.error(f"Invalid OSM GeoJSON upload: {exc}")
+            st.stop()
 
-osm_geojson_str: str | None = None
-if uploaded_osm_geojson is not None:
-    raw_osm_bytes = uploaded_osm_geojson.getvalue()
-    if len(raw_osm_bytes) > MAX_GEOJSON_BYTES:
-        st.error(f"Uploaded GeoJSON exceeds {MAX_GEOJSON_BYTES // (1024*1024)} MB limit.")
-        st.stop()
     try:
-        osm_geojson_str = raw_osm_bytes.decode("utf-8")
-        parsed_check = json.loads(osm_geojson_str)
-        if not isinstance(parsed_check, dict) or parsed_check.get("type") != "FeatureCollection":
-            raise ValueError("GeoJSON root must be a FeatureCollection.")
-    except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
-        st.error(f"Invalid OSM GeoJSON upload: {exc}")
-        st.stop()
-
-try:
-    with st.spinner("Running SAR segmentation & geospatial analysis..."):
-        seg, impact, viz_path, geojson_path, csv_path = _run_raster_pipeline(
-            str(raster_to_run),
-            str(gt_to_run) if gt_to_run else None,
-            band_index,
-            apply_morph,
-            morph_radius,
-            fetch_osm,
-            osm_geojson_str,
-            deterministic_run_id,
-        )
-except Exception as exc:
-    st.error(f"Raster processing failed: {exc}")
-    st.stop()
+        with st.spinner("Running SAR segmentation & geospatial analysis..."):
+            seg, impact, viz_path, geojson_path, csv_path = _run_raster_pipeline(
+                str(raster_to_run),
+                str(gt_to_run) if gt_to_run else None,
+                band_index,
+                apply_morph,
+                morph_radius,
+                fetch_osm,
+                osm_geojson_str,
+                deterministic_run_id,
+            )
+    except Exception as exc:
+        st.error(f"Raster processing failed: {exc}")
+        seg = None
+        impact = None
 
 # Collect GNSS / NavIC incidents
 incidents: list[GNSSIncidentReport] = []
@@ -308,14 +316,20 @@ else:
         )
     ]
 
-correlate_incidents_with_flood(incidents, impact.flood_geojson)
-accessibility = analyze_accessibility(impact, incidents=incidents)
-plan = run_response_workflow(seg, impact, incidents=incidents, accessibility=accessibility)
-raster_in_region = is_raster_in_region(impact.bounds_wgs84, region)
+if impact is not None:
+    correlate_incidents_with_flood(incidents, impact.flood_geojson)
+    accessibility = analyze_accessibility(impact, incidents=incidents)
+    plan = run_response_workflow(seg, impact, incidents=incidents, accessibility=accessibility)
+    raster_in_region = is_raster_in_region(impact.bounds_wgs84, region)
+else:
+    correlate_incidents_with_flood(incidents, {"type": "FeatureCollection", "features": []})
+    accessibility = None
+    plan = None
+    raster_in_region = False
 
 # Top Operational KPIs (strictly scoped to selected operational region)
 k1, k2, k3, k4 = st.columns(4)
-if raster_in_region:
+if raster_in_region and impact is not None and plan is not None:
     k1.metric(
         f"Regional Flooded Area ({region.state.split(',')[0]})",
         f"{impact.flood_area_km2:.2f} km²" if impact.flood_area_km2 is not None else "N/A",
@@ -331,10 +345,10 @@ else:
     k2.metric(
         f"Regional Priority ({region.state.split(',')[0]})",
         "Awaiting Regional Raster",
-        "Benchmark metrics separated below",
+        "Benchmark metrics separated below" if impact is not None else "No raster loaded",
     )
 
-if impact.osm_status.startswith("ok"):
+if impact is not None and impact.osm_status.startswith("ok"):
     k3.metric(
         "OSM Roads / Facilities Affected",
         f"{impact.affected_roads_count} / {impact.affected_facilities_count}",
@@ -344,7 +358,7 @@ else:
     k3.metric(
         "OSM Infrastructure",
         "Unavailable / Skipped",
-        impact.osm_status,
+        impact.osm_status if impact is not None else "Awaiting raster bounds",
     )
 
 if incidents:
@@ -364,7 +378,7 @@ else:
     k4.metric("GNSS / NavIC Telemetry", "0 active", "Parse error" if nmea_error else "None")
 
 # Separate Benchmark Validation Strip when loaded raster is outside the operational region
-if not raster_in_region and impact.georeferenced:
+if not raster_in_region and impact is not None and impact.georeferenced and plan is not None and seg is not None:
     st.caption(
         f"**Benchmark Validation Metrics (Sen1Floods11 — Bolivia, outside {region.state})** · "
         "Separated from operational region metrics:"
@@ -401,18 +415,26 @@ with col_prov:
                 },
                 {
                     "Component": "Satellite Imagery",
-                    "Source": "Sen1Floods11 Bolivia_103757 (Benchmark)" if input_mode.startswith("Benchmark") else "User Uploaded GeoTIFF",
-                    "Status": f"Real Raster (Inside {region.state})" if raster_in_region else f"Real Benchmark Raster (Outside {region.state})",
+                    "Source": (
+                        "None loaded"
+                        if seg is None
+                        else ("Sen1Floods11 Bolivia_103757 (Benchmark)" if input_mode.startswith("Benchmark") else "User Uploaded GeoTIFF")
+                    ),
+                    "Status": (
+                        "Unavailable (Upload GeoTIFF to analyse)"
+                        if impact is None
+                        else (f"Real Raster (Inside {region.state})" if raster_in_region else f"Real Benchmark Raster (Outside {region.state})")
+                    ),
                 },
                 {
                     "Component": "Flood Segmentation",
-                    "Source": seg.method_name,
-                    "Status": "Calculated (Image-Processing Baseline, not DL)",
+                    "Source": seg.method_name if seg is not None else "Not run (no raster)",
+                    "Status": "Calculated (Image-Processing Baseline, not DL)" if seg is not None else "Pending raster",
                 },
                 {
                     "Component": "OSM Infrastructure Vectors",
                     "Source": "Overpass API / Uploaded GeoJSON",
-                    "Status": impact.osm_status,
+                    "Status": impact.osm_status if impact is not None else "Unavailable (no raster)",
                 },
                 {
                     "Component": "NavIC / GNSS Incidents",
@@ -448,268 +470,157 @@ tab_map, tab_impact, tab_gnss, tab_viz, tab_plan, tab_export = st.tabs(
 )
 
 with tab_map:
-    is_region_view = map_focus.startswith("Operational Region") or not impact.georeferenced or impact.bounds_wgs84 is None
-    if is_region_view:
-        center_lat, center_lon = region.center_lat, region.center_lon
-        zoom_start = region.default_zoom
-        if not raster_in_region and impact.georeferenced:
-            st.info(
-                f"**Geographic Honesty Notice:** Showing **{region.state} — {region.name}** operational view. "
-                "The active `Bolivia_103757` benchmark chip is located in Bolivia, so its flood polygons are **not** overlaid onto this region. "
-                "Switch **Map Focus** in the sidebar to `Satellite Raster Extent` to inspect the Bolivia flood polygons, or upload a regional GeoTIFF."
-            )
-    else:
-        min_lon, min_lat, max_lon, max_lat = impact.bounds_wgs84
-        center_lat = (min_lat + max_lat) / 2.0
-        center_lon = (min_lon + max_lon) / 2.0
-        zoom_start = 13
+    is_region_view = map_focus.startswith("Operational Region") or impact is None or not impact.georeferenced or impact.bounds_wgs84 is None
+    if is_region_view and not raster_in_region and impact is not None and impact.georeferenced:
+        st.info(
+            f"**Geographic Honesty Notice:** Showing **{region.state} — {region.name}** operational view. "
+            "The active `Bolivia_103757` benchmark chip is located in Bolivia, so its flood polygons are **not** overlaid onto this region. "
+            "Switch **Map Focus** in the sidebar to `Satellite Raster Extent` to inspect the Bolivia flood polygons, or upload a regional GeoTIFF."
+        )
 
-    m = folium.Map(
-        location=[center_lat, center_lon],
-        zoom_start=zoom_start,
-        tiles="OpenStreetMap",
-        attr="© OpenStreetMap contributors",
+    m = build_operational_map(
+        region=region,
+        incidents=incidents,
+        impact=impact,
+        accessibility=accessibility,
+        is_region_view=is_region_view,
+        raster_in_region=raster_in_region,
     )
-
-    # 1. Region Bounding Box & Reference Corridors
-    reg_group = folium.FeatureGroup(name=f"[Reference Region] {region.name} Bounds")
-    r_min_lon, r_min_lat, r_max_lon, r_max_lat = region.bbox_wgs84
-    folium.Rectangle(
-        bounds=[[r_min_lat, r_min_lon], [r_max_lat, r_max_lon]],
-        color="#555555",
-        weight=1.5,
-        dash_array="4, 4",
-        fill=False,
-        tooltip=f"{region.state} — {region.name} Operational Bounding Box",
-    ).add_to(reg_group)
-    reg_group.add_to(m)
-
-    for corr in region.corridors:
-        c_grp = folium.FeatureGroup(name=f"[Reference Corridor] {corr.name}")
-        folium.Rectangle(
-            bounds=corr.bounds,
-            color=corr.color,
-            weight=2,
-            dash_array="5, 5",
-            fill=True,
-            fill_opacity=0.07,
-            tooltip=f"{corr.name} (Reference Corridor)",
-        ).add_to(c_grp)
-        c_grp.add_to(m)
-
-    # 2. Flood polygons (only render on Region View if raster overlaps region, or always on Raster Extent view)
-    if impact.georeferenced and impact.bounds_wgs84 is not None and (not is_region_view or raster_in_region):
-        min_lon, min_lat, max_lon, max_lat = impact.bounds_wgs84
-        bounds_group = folium.FeatureGroup(name="[Real Raster] Satellite Bounds")
-        folium.Rectangle(
-            bounds=[[min_lat, min_lon], [max_lat, max_lon]],
-            color="#3388ff",
-            weight=2,
-            fill=False,
-            tooltip="Satellite Raster Bounds",
-        ).add_to(bounds_group)
-        bounds_group.add_to(m)
-
-        if impact.flood_geojson["features"]:
-            folium.GeoJson(
-                impact.flood_geojson,
-                name="[SAR Baseline] Detected Flood Extent",
-                style_function=lambda _: {
-                    "fillColor": "#00bfff",
-                    "color": "#0077be",
-                    "weight": 1,
-                    "fillOpacity": 0.45,
-                },
-            ).add_to(m)
-
-    # 3. Separate toggleable OSM layers (when available)
-    if impact.affected_features:
-        roads_grp = folium.FeatureGroup(name="[OSM Real Data] Roads")
-        bldgs_grp = folium.FeatureGroup(name="[OSM Real Data] Buildings")
-        facs_grp = folium.FeatureGroup(name="[OSM Real Data] Hospitals & Critical Facilities")
-
-        for feat in impact.affected_features[:400]:
-            col = "#d62728" if feat.is_affected else "#2ca02c"
-            lbl = f"[{'AFFECTED' if feat.is_affected else 'Clear'}] {feat.category}: {feat.name} ({feat.subtype})"
-            target_grp = facs_grp if feat.category == "critical_facility" else (roads_grp if feat.category == "road" else bldgs_grp)
-            if feat.geometry_geojson.get("type") == "Point":
-                lon, lat = feat.geometry_geojson["coordinates"]
-                folium.CircleMarker(location=[lat, lon], radius=5, color=col, fill=True, popup=lbl).add_to(target_grp)
-            else:
-                folium.GeoJson(feat.geometry_geojson, style_function=lambda _, c=col: {"color": c, "weight": 2}, tooltip=lbl).add_to(target_grp)
-
-        roads_grp.add_to(m)
-        bldgs_grp.add_to(m)
-        facs_grp.add_to(m)
-
-    # 4. GNSS / NavIC Incident Markers
-    if incidents:
-        mode_tag = incidents[0].positioning_mode
-        inc_group = folium.FeatureGroup(name=f"[{mode_tag}] GNSS / NavIC Field Incidents")
-        for inc in incidents:
-            color = (
-                "green"
-                if inc.positioning_mode == "NAVIC_INDICATED_NMEA"
-                else ("orange" if inc.positioning_mode == "DEMONSTRATION_SIMULATED" else "blue")
-            )
-            popup_html = (
-                f"<b>{inc.report_id}</b> ({inc.observer_type})<br>"
-                f"Mode: <code>{inc.positioning_mode}</code><br>"
-                f"Constellation: {inc.constellation}<br>"
-                f"Time: {inc.timestamp_utc}<br>"
-                f"Accuracy: {inc.accuracy_m or 'N/A'} m<br>"
-                f"In Flood Zone: {inc.in_flood_zone}<br>"
-                f"Notes: {inc.notes}"
-            )
-            icon_name = (
-                "ok-sign"
-                if inc.positioning_mode == "NAVIC_INDICATED_NMEA"
-                else ("exclamation-sign" if inc.positioning_mode == "DEMONSTRATION_SIMULATED" else "info-sign")
-            )
-            folium.Marker(
-                location=[inc.latitude, inc.longitude],
-                popup=folium.Popup(popup_html, max_width=280),
-                tooltip=f"{inc.report_id} [{inc.positioning_mode}]",
-                icon=folium.Icon(color=color, icon=icon_name),
-            ).add_to(inc_group)
-        inc_group.add_to(m)
-
-    # 5. Estimated Alternative Route (only when road network + valid origin/dest exist)
-    if accessibility.route_evaluation and accessibility.route_evaluation.alternative_geojson:
-        route_grp = folium.FeatureGroup(name="[Estimated Route] Flood-Excluding Path (Unverified)")
-        folium.GeoJson(
-            accessibility.route_evaluation.alternative_geojson,
-            style_function=lambda _: {"color": "#10b981", "weight": 4, "dash_array": "6, 4"},
-            tooltip=accessibility.route_evaluation.note,
-        ).add_to(route_grp)
-        route_grp.add_to(m)
-
-    folium.LayerControl(collapsed=False).add_to(m)
-    st_folium(m, width=None, height=520, returned_objects=[])
+    st_folium(
+        m,
+        use_container_width=True,
+        height=520,
+        returned_objects=[],
+        key=f"aegis_map_{region.region_id}_{'reg' if is_region_view else 'ras'}",
+    )
     st.markdown(
         "**Map Legend:** `Dashed boxes` = Regional Reference Corridors · "
         "`Cyan` = SAR Baseline Flood Extent · `Orange Pin` = Simulated Demo GNSS · "
         "`Blue Pin` = Standard GNSS / Manual · `Green Pin` = NavIC-Indicated NMEA · "
+        "`Basemaps:` OpenStreetMap / OpenTopoMap (switchable via Layer Control) · "
         "`Attribution:` © OpenStreetMap contributors"
     )
 
 with tab_impact:
     st.subheader("Flood Impact & Accessibility Intelligence")
-    st.caption(
-        "Distinguishes **Calculated** (direct flood-polygon intersections), **Estimated** (~250 m proximity buffer), "
-        "and **Simulated** (demo telemetry). Never invents population, hospital availability, or safe routes. "
-        f"OSM Source Status: `{impact.osm_status}`"
-    )
-
-    osm_loaded = impact.osm_status.startswith("ok")
-    i1, i2, i3, i4 = st.columns(4)
-    if osm_loaded:
-        i1.metric(
-            "Affected Roads [Calculated / Est.]",
-            f"{impact.affected_roads_count} direct",
-            f"+{impact.potentially_affected_roads_count} proximity (~250m) of {impact.total_osm_roads}",
-        )
-        i2.metric(
-            "Affected Buildings [Calculated / Est.]",
-            f"{impact.affected_buildings_count} direct",
-            f"+{impact.potentially_affected_buildings_count} proximity (~250m) of {impact.total_osm_buildings}",
-        )
-        i3.metric(
-            "Critical Facilities [Calculated / Est.]",
-            f"{impact.affected_facilities_count} direct",
-            f"+{impact.potentially_affected_facilities_count} nearby of {impact.total_osm_facilities} mapped",
-        )
+    if impact is None or plan is None or accessibility is None:
+        st.info("No satellite raster loaded. Upload a GeoTIFF in the sidebar to run flood intersection and NetworkX road accessibility analysis.")
     else:
-        i1.metric("Affected Roads", "Data Unavailable", "Enable Overpass or upload GeoJSON")
-        i2.metric("Affected Buildings", "Data Unavailable", "Enable Overpass or upload GeoJSON")
-        i3.metric("Critical Facilities", "Data Unavailable", "Enable Overpass or upload GeoJSON")
+        st.caption(
+            "Distinguishes **Calculated** (direct flood-polygon intersections), **Estimated** (~250 m proximity buffer), "
+            "and **Simulated** (demo telemetry). Never invents population, hospital availability, or safe routes. "
+            f"OSM Source Status: `{impact.osm_status}`"
+        )
 
-    i4.metric(
-        "Data Confidence",
-        plan.priority.data_confidence,
-        f"Priority: {plan.priority.score}/100 ({'Benchmark' if not raster_in_region else 'Regional'})",
-    )
-
-    col_imp, col_acc = st.columns(2)
-    with col_imp:
-        st.markdown("### Infrastructure Impact Summary")
-        if osm_loaded and impact.affected_features:
-            summary_df = pd.DataFrame(
-                [
-                    {
-                        "Category": "Roads",
-                        "Total Mapped": impact.total_osm_roads,
-                        "Direct Intersection (Calculated)": impact.affected_roads_count,
-                        "~250m Proximity (Estimate)": impact.potentially_affected_roads_count,
-                    },
-                    {
-                        "Category": "Buildings",
-                        "Total Mapped": impact.total_osm_buildings,
-                        "Direct Intersection (Calculated)": impact.affected_buildings_count,
-                        "~250m Proximity (Estimate)": impact.potentially_affected_buildings_count,
-                    },
-                    {
-                        "Category": "Critical Facilities",
-                        "Total Mapped": impact.total_osm_facilities,
-                        "Direct Intersection (Calculated)": impact.affected_facilities_count,
-                        "~250m Proximity (Estimate)": impact.potentially_affected_facilities_count,
-                    },
-                ]
+        osm_loaded = impact.osm_status.startswith("ok")
+        i1, i2, i3, i4 = st.columns(4)
+        if osm_loaded:
+            i1.metric(
+                "Affected Roads [Calculated / Est.]",
+                f"{impact.affected_roads_count} direct",
+                f"+{impact.potentially_affected_roads_count} proximity (~250m) of {impact.total_osm_roads}",
             )
-            st.dataframe(summary_df, use_container_width=True, hide_index=True)
-
-            imp_rows = [
-                {
-                    "Category": f.category,
-                    "Name": f.name,
-                    "Type": f.subtype,
-                    "Impact Status": f.impact_status,
-                    "Approx. Dist (m)": f.distance_m_approx,
-                }
-                for f in impact.affected_features
-                if f.impact_status != "clear" or f.category == "critical_facility"
-            ]
-            if imp_rows:
-                st.dataframe(pd.DataFrame(imp_rows[:100]), use_container_width=True, hide_index=True)
-            else:
-                st.info("No loaded OSM features intersected or fell within 250 m of the detected flood polygons.")
+            i2.metric(
+                "Affected Buildings [Calculated / Est.]",
+                f"{impact.affected_buildings_count} direct",
+                f"+{impact.potentially_affected_buildings_count} proximity (~250m) of {impact.total_osm_buildings}",
+            )
+            i3.metric(
+                "Critical Facilities [Calculated / Est.]",
+                f"{impact.affected_facilities_count} direct",
+                f"+{impact.potentially_affected_facilities_count} nearby of {impact.total_osm_facilities} mapped",
+            )
         else:
-            st.info(
-                "No OSM infrastructure data is currently loaded. To run intersection analysis, either enable "
-                "**Query Live OpenStreetMap (Overpass API)** or upload a local **OSM GeoJSON Extract (.geojson)** in the sidebar."
-            )
+            i1.metric("Affected Roads", "Data Unavailable", "Enable Overpass or upload GeoJSON")
+            i2.metric("Affected Buildings", "Data Unavailable", "Enable Overpass or upload GeoJSON")
+            i3.metric("Critical Facilities", "Data Unavailable", "Enable Overpass or upload GeoJSON")
 
-    with col_acc:
-        st.markdown("### NetworkX Road Accessibility & Routing")
-        if accessibility.status == "ok":
-            a1, a2, a3 = st.columns(3)
-            a1.metric("Road Graph (Calculated)", f"{accessibility.total_nodes} nodes", f"{accessibility.total_edges} edges")
-            a2.metric("Flooded Edges (Calculated)", f"{accessibility.affected_edges} excluded", f"+{accessibility.potentially_affected_edges} nearby")
-            a3.metric("Potentially Isolated (Est.)", f"{accessibility.potentially_isolated_components} new split(s)", f"{accessibility.components_before_flood} → {accessibility.components_after_flood} comps")
+        i4.metric(
+            "Data Confidence",
+            plan.priority.data_confidence,
+            f"Priority: {plan.priority.score}/100 ({'Benchmark' if not raster_in_region else 'Regional'})",
+        )
 
-            if accessibility.route_evaluation is not None:
-                reval = accessibility.route_evaluation
-                is_sim_origin = any(inc.positioning_mode == "DEMONSTRATION_SIMULATED" for inc in incidents)
-                route_tag = "Simulated Origin / Estimated Route" if is_sim_origin else "Estimated Alternative Route"
-                st.markdown(f"**{route_tag}:** `{reval.origin_label}` → `{reval.destination_label}`")
-                st.markdown(
-                    f"- Baseline distance: `{reval.baseline_distance_m or 'N/A'} m` | "
-                    f"Flood-excluding distance: `{reval.alternative_distance_m or 'N/A'} m` | "
-                    f"Reachable: `{reval.reachable_after_flood}`"
+        col_imp, col_acc = st.columns(2)
+        with col_imp:
+            st.markdown("### Infrastructure Impact Summary")
+            if osm_loaded and impact.affected_features:
+                summary_df = pd.DataFrame(
+                    [
+                        {
+                            "Category": "Roads",
+                            "Total Mapped": impact.total_osm_roads,
+                            "Direct Intersection (Calculated)": impact.affected_roads_count,
+                            "~250m Proximity (Estimate)": impact.potentially_affected_roads_count,
+                        },
+                        {
+                            "Category": "Buildings",
+                            "Total Mapped": impact.total_osm_buildings,
+                            "Direct Intersection (Calculated)": impact.affected_buildings_count,
+                            "~250m Proximity (Estimate)": impact.potentially_affected_buildings_count,
+                        },
+                        {
+                            "Category": "Critical Facilities",
+                            "Total Mapped": impact.total_osm_facilities,
+                            "Direct Intersection (Calculated)": impact.affected_facilities_count,
+                            "~250m Proximity (Estimate)": impact.potentially_affected_facilities_count,
+                        },
+                    ]
                 )
-                st.caption(reval.note)
+                st.dataframe(summary_df, use_container_width=True, hide_index=True)
+
+                imp_rows = [
+                    {
+                        "Category": f.category,
+                        "Name": f.name,
+                        "Type": f.subtype,
+                        "Impact Status": f.impact_status,
+                        "Approx. Dist (m)": f.distance_m_approx,
+                    }
+                    for f in impact.affected_features
+                    if f.impact_status != "clear" or f.category == "critical_facility"
+                ]
+                if imp_rows:
+                    st.dataframe(pd.DataFrame(imp_rows[:100]), use_container_width=True, hide_index=True)
+                else:
+                    st.info("No loaded OSM features intersected or fell within 250 m of the detected flood polygons.")
             else:
-                st.info("Alternative route not computed (requires both an origin incident and a clear destination facility within 2 km of the road graph).")
+                st.info(
+                    "No OSM infrastructure data is currently loaded. To run intersection analysis, either enable "
+                    "**Query Live OpenStreetMap (Overpass API)** or upload a local **OSM GeoJSON Extract (.geojson)** in the sidebar."
+                )
 
-            st.warning(accessibility.safety_disclaimer)
-        else:
-            st.info(f"Route Analysis Status: `{accessibility.status}`")
-            for n in accessibility.notes:
-                st.markdown(f"- {n}")
+        with col_acc:
+            st.markdown("### NetworkX Road Accessibility & Routing")
+            if accessibility.status == "ok":
+                a1, a2, a3 = st.columns(3)
+                a1.metric("Road Graph (Calculated)", f"{accessibility.total_nodes} nodes", f"{accessibility.total_edges} edges")
+                a2.metric("Flooded Edges (Calculated)", f"{accessibility.affected_edges} excluded", f"+{accessibility.potentially_affected_edges} nearby")
+                a3.metric("Potentially Isolated (Est.)", f"{accessibility.potentially_isolated_components} new split(s)", f"{accessibility.components_before_flood} → {accessibility.components_after_flood} comps")
 
-    with st.expander("Explanation of Calculations, Estimates & Uncertainty", expanded=False):
-        for r in plan.priority.confidence_reasons + plan.priority.assumptions + plan.priority.uncertainty_notes:
-            st.markdown(f"- {r}")
+                if accessibility.route_evaluation is not None:
+                    reval = accessibility.route_evaluation
+                    is_sim_origin = any(inc.positioning_mode == "DEMONSTRATION_SIMULATED" for inc in incidents)
+                    route_tag = "Simulated Origin / Estimated Route" if is_sim_origin else "Estimated Alternative Route"
+                    st.markdown(f"**{route_tag}:** `{reval.origin_label}` → `{reval.destination_label}`")
+                    st.markdown(
+                        f"- Baseline distance: `{reval.baseline_distance_m or 'N/A'} m` | "
+                        f"Flood-excluding distance: `{reval.alternative_distance_m or 'N/A'} m` | "
+                        f"Reachable: `{reval.reachable_after_flood}`"
+                    )
+                    st.caption(reval.note)
+                else:
+                    st.info("Alternative route not computed (requires both an origin incident and a clear destination facility within 2 km of the road graph).")
+
+                st.warning(accessibility.safety_disclaimer)
+            else:
+                st.info(f"Route Analysis Status: `{accessibility.status}`")
+                for n in accessibility.notes:
+                    st.markdown(f"- {n}")
+
+        with st.expander("Explanation of Calculations, Estimates & Uncertainty", expanded=False):
+            for r in plan.priority.confidence_reasons + plan.priority.assumptions + plan.priority.uncertainty_notes:
+                st.markdown(f"- {r}")
 
 with tab_gnss:
     st.subheader("NavIC / GNSS Positioning & Field Telemetry")
@@ -744,76 +655,85 @@ with tab_gnss:
         st.warning("No valid GNSS incidents loaded.")
 
 with tab_viz:
-    st.caption(f"Method: **{seg.method_name}** (Reproducible image-processing baseline — not a trained deep learning model)")
-    st.image(viz_path, use_container_width=True)
-    if seg.metrics:
-        m1, m2, m3, m4 = st.columns(4)
-        m1.metric("IoU vs Label", f"{seg.metrics['iou']:.3f}")
-        m2.metric("F1 Score", f"{seg.metrics['f1']:.3f}")
-        m3.metric("Precision", f"{seg.metrics['precision']:.3f}")
-        m4.metric("Recall", f"{seg.metrics['recall']:.3f}")
+    if seg is None or viz_path is None:
+        st.info("No satellite raster loaded. Upload a GeoTIFF in the sidebar to view SAR imagery and flood mask segmentation.")
+    else:
+        st.caption(f"Method: **{seg.method_name}** (Reproducible image-processing baseline — not a trained deep learning model)")
+        st.image(viz_path, use_container_width=True)
+        if seg.metrics:
+            m1, m2, m3, m4 = st.columns(4)
+            m1.metric("IoU vs Label", f"{seg.metrics['iou']:.3f}")
+            m2.metric("F1 Score", f"{seg.metrics['f1']:.3f}")
+            m3.metric("Precision", f"{seg.metrics['precision']:.3f}")
+            m4.metric("Recall", f"{seg.metrics['recall']:.3f}")
 
 with tab_plan:
-    scope_label = f"{region.state} Operational" if raster_in_region else "Bolivia Benchmark Validation"
-    col_l, col_r = st.columns(2)
-    with col_l:
-        st.subheader(f"Explainable Priority: {plan.priority.score}/100 ({plan.priority.level})")
-        st.caption(f"Evaluation Scope: **{scope_label}** · Data Confidence: **{plan.priority.data_confidence}**")
-        comp_df = pd.DataFrame(
-            [{"Factor": k, "Points": v, "Weight": plan.priority.weights[k]} for k, v in plan.priority.components.items()]
-        )
-        st.dataframe(comp_df, use_container_width=True, hide_index=True)
-        st.markdown("**Confidence, Assumptions & Uncertainty**")
-        for item in plan.priority.confidence_reasons + plan.priority.assumptions + plan.priority.uncertainty_notes:
-            st.markdown(f"- {item}")
+    if plan is None:
+        st.info("No satellite raster loaded. Upload a GeoTIFF in the sidebar to generate priority scores and response recommendations.")
+    else:
+        scope_label = f"{region.state} Operational" if raster_in_region else "Bolivia Benchmark Validation"
+        col_l, col_r = st.columns(2)
+        with col_l:
+            st.subheader(f"Explainable Priority: {plan.priority.score}/100 ({plan.priority.level})")
+            st.caption(f"Evaluation Scope: **{scope_label}** · Data Confidence: **{plan.priority.data_confidence}**")
+            comp_df = pd.DataFrame(
+                [{"Factor": k, "Points": v, "Weight": plan.priority.weights[k]} for k, v in plan.priority.components.items()]
+            )
+            st.dataframe(comp_df, use_container_width=True, hide_index=True)
+            st.markdown("**Confidence, Assumptions & Uncertainty**")
+            for item in plan.priority.confidence_reasons + plan.priority.assumptions + plan.priority.uncertainty_notes:
+                st.markdown(f"- {item}")
 
-    with col_r:
-        st.subheader("Traceable Response Workflow")
-        for step in plan.workflow_trace:
-            with st.expander(f"{step.agent_name} — {step.status.upper()}", expanded=True):
-                st.write(step.conclusion)
-                for ev in step.evidence:
-                    st.markdown(f"- `{ev}`")
+        with col_r:
+            st.subheader("Traceable Response Workflow")
+            for step in plan.workflow_trace:
+                with st.expander(f"{step.agent_name} — {step.status.upper()}", expanded=True):
+                    st.write(step.conclusion)
+                    for ev in step.evidence:
+                        st.markdown(f"- `{ev}`")
 
-    st.divider()
-    st.subheader("Human-Approved Emergency Recommendations")
-    st.warning("All recommendations require human operator verification and approval before field dispatch.")
-    for idx, rec in enumerate(plan.recommendations):
-        st.checkbox(f"Approve Action {idx + 1}: {rec['action']}", key=f"approve_act_{idx}")
-        st.markdown(f"  - **Evidence:** {rec['evidence']}")
-        st.markdown(f"  - **Uncertainty:** {rec['uncertainty']}")
+        st.divider()
+        st.subheader("Human-Approved Emergency Recommendations")
+        st.warning("All recommendations require human operator verification and approval before field dispatch.")
+        for idx, rec in enumerate(plan.recommendations):
+            st.checkbox(f"Approve Action {idx + 1}: {rec['action']}", key=f"approve_act_{idx}")
+            st.markdown(f"  - **Evidence:** {rec['evidence']}")
+            st.markdown(f"  - **Uncertainty:** {rec['uncertainty']}")
 
 with tab_export:
-    st.write("Generated outputs (ready for download):")
-    st.code(f"{Path(geojson_path).name}\n{Path(csv_path).name}\n{Path(viz_path).name}")
-    e1, e2, e3 = st.columns(3)
-    with e1:
-        st.download_button(
-            "Download Flood Extent (.geojson)",
-            data=Path(geojson_path).read_text(encoding="utf-8"),
-            file_name=Path(geojson_path).name,
-            mime="application/geo+json",
-        )
-    with e2:
-        st.download_button(
-            "Download Impact Summary (.csv)",
-            data=Path(csv_path).read_text(encoding="utf-8"),
-            file_name=Path(csv_path).name,
-            mime="text/csv",
-        )
-    with e3:
-        report_payload = {
-            "application": "AEGIS — Disaster-Zone Intelligence & Response System",
-            "operational_region": f"{region.state} — {region.name}",
-            "run_id": st.session_state["last_run_id"],
-            "method": seg.method_name,
-            "priority": {"score": plan.priority.score, "level": plan.priority.level},
-            "incidents": [inc.__dict__ for inc in incidents],
-            "recommendations": plan.recommendations,
-        }
-        st.download_button(
-            "Download Operations Report (.json)",
-            data=json.dumps(report_payload, indent=2),
-            file_name=f"{st.session_state['last_run_id']}_operations_report.json",
-            mime="application/json",
-        )
+    if seg is None or plan is None or geojson_path is None or csv_path is None or viz_path is None:
+        st.info("No satellite raster loaded. Upload a GeoTIFF in the sidebar to generate GeoJSON, CSV, and JSON exports.")
+    else:
+        st.write("Generated outputs (ready for download):")
+        st.code(f"{Path(geojson_path).name}\n{Path(csv_path).name}\n{Path(viz_path).name}")
+        e1, e2, e3 = st.columns(3)
+        with e1:
+            st.download_button(
+                "Download Flood Extent (.geojson)",
+                data=Path(geojson_path).read_text(encoding="utf-8"),
+                file_name=Path(geojson_path).name,
+                mime="application/geo+json",
+            )
+        with e2:
+            st.download_button(
+                "Download Impact Summary (.csv)",
+                data=Path(csv_path).read_text(encoding="utf-8"),
+                file_name=Path(csv_path).name,
+                mime="text/csv",
+            )
+        with e3:
+            report_payload = {
+                "application": "AEGIS — Disaster-Zone Intelligence & Response System",
+                "operational_region": f"{region.state} — {region.name}",
+                "run_id": st.session_state["last_run_id"],
+                "method": seg.method_name,
+                "priority": {"score": plan.priority.score, "level": plan.priority.level},
+                "incidents": [inc.__dict__ for inc in incidents],
+                "recommendations": plan.recommendations,
+            }
+            st.download_button(
+                "Download Operations Report (.json)",
+                data=json.dumps(report_payload, indent=2),
+                file_name=f"{st.session_state['last_run_id']}_operations_report.json",
+                mime="application/json",
+            )

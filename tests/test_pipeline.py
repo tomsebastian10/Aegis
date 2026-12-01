@@ -278,5 +278,42 @@ def test_security_and_invalid_inputs(tmp_path):
     assert inc_gsa.positioning_mode == "NAVIC_INDICATED_NMEA"
 
 
+def test_operational_map_renders_without_raster():
+    from src.geospatial.map_view import build_operational_map
+    from src.geospatial.navic_gnss import get_demo_incidents_from_region
+    from src.geospatial.regions import get_region_config
+
+    assam = get_region_config("assam_brahmaputra")
+    incidents = get_demo_incidents_from_region(assam)
+    m = build_operational_map(
+        region=assam,
+        incidents=incidents,
+        impact=None,
+        accessibility=None,
+        is_region_view=True,
+        raster_in_region=False,
+    )
+    html = m.get_root().render()
+    assert "leaflet" in html.lower()
+    assert "Majuli Island" in html
+    assert "DEMO-MAJULI-01" in html
+
+
+def test_streamlit_app_renders_without_raster(tmp_path, monkeypatch):
+    from streamlit.testing.v1 import AppTest
+
+    monkeypatch.setenv("AEGIS_DATA_DIR", str(tmp_path))
+    at = AppTest.from_file(str(PROJECT_ROOT / "app.py"), default_timeout=20).run()
+    assert not at.exception
+    assert [t.label for t in at.tabs] == [
+        "Operational Map",
+        "Impact & Accessibility",
+        "NavIC / GNSS Positioning",
+        "SAR Imagery & Mask",
+        "Priority & Response Plan",
+        "Exports",
+    ]
+
+
 
 
